@@ -6,7 +6,7 @@ import string
 import sqlite3
 import aiohttp
 from aiohttp import web
-from aiogram import Bot, Dispatcher, Router, F
+from aiogram import Bot, Dispatcher, Router, F, types
 from aiogram.types import (
     Message,
     CallbackQuery,
@@ -65,6 +65,7 @@ CREATE TABLE IF NOT EXISTS messages(
     chat_id INTEGER NOT NULL,
     message_id INTEGER NOT NULL,
     user_id INTEGER,
+    is_from_partner INTEGER DEFAULT 1,
     name TEXT,
     username TEXT,
     text TEXT,
@@ -76,6 +77,12 @@ CREATE TABLE IF NOT EXISTS messages(
     PRIMARY KEY(connection_id, chat_id, message_id)
 )
 """)
+
+try:
+    db.execute("ALTER TABLE messages ADD COLUMN is_from_partner INTEGER DEFAULT 1")
+    db.commit()
+except sqlite3.OperationalError:
+    pass
 
 db.execute("""
 CREATE TABLE IF NOT EXISTS user_filters(
@@ -95,7 +102,9 @@ db.commit()
 _mute_cache = {}
 _antimute_cache = {}
 
-for cid, chat_id, muted, antimute in db.execute("SELECT connection_id, chat_id, muted, antimute FROM chats").fetchall():
+for cid, chat_id, muted, antimute in db.execute(
+    "SELECT connection_id, chat_id, muted, antimute FROM chats"
+).fetchall():
     _mute_cache[(cid, chat_id)] = bool(muted)
     _antimute_cache[(cid, chat_id)] = bool(antimute)
 
@@ -108,7 +117,9 @@ def get_owner(cid):
 
 
 def get_user_filter_settings(user_id):
-    row = db.execute("SELECT mode, custom_chars FROM user_filters WHERE user_id=?", (user_id,)).fetchone()
+    row = db.execute(
+        "SELECT mode, custom_chars FROM user_filters WHERE user_id=?", (user_id,)
+    ).fetchone()
     if row:
         return row[0], row[1] or ""
     return "letters_only", ""
@@ -133,12 +144,16 @@ def set_user_custom_chars(user_id, custom_chars):
 
 
 def is_username_used(username: str) -> bool:
-    row = db.execute("SELECT 1 FROM used_usernames WHERE username=?", (username.lower(),)).fetchone()
+    row = db.execute(
+        "SELECT 1 FROM used_usernames WHERE username=?", (username.lower(),)
+    ).fetchone()
     return bool(row)
 
 
 def mark_username_used(username: str):
-    db.execute("INSERT OR IGNORE INTO used_usernames(username) VALUES (?)", (username.lower(),))
+    db.execute(
+        "INSERT OR IGNORE INTO used_usernames(username) VALUES (?)", (username.lower(),)
+    )
     db.commit()
 
 
@@ -188,34 +203,48 @@ def is_clone(cid, chat_id):
     return bool(row and row[0])
 
 
-def save_message(message: Message):
+def extract_media(message: Message):
+    content_type = message.content_type
+    media_file_id = None
+
+    if message.photo:
+        media_file_id = message.photo[-1].file_id
+        content_type = "photo"
+    elif message.sticker:
+        media_file_id = message.sticker.file_id
+        content_type = "sticker"
+    elif message.animation:
+        media_file_id = message.animation.file_id
+        content_type = "animation"
+    elif message.video:
+        media_file_id = message.video.file_id
+        content_type = "video"
+    elif message.video_note:
+        media_file_id = message.video_note.file_id
+        content_type = "video_note"
+    elif message.voice:
+        media_file_id = message.voice.file_id
+        content_type = "voice"
+    elif message.audio:
+        media_file_id = message.audio.file_id
+        content_type = "audio"
+    elif message.document:
+        media_file_id = message.document.file_id
+        content_type = "document"
+
+    return content_type, media_file_id
+
+
+def save_message(message: Message, is_from_partner: bool = True):
     cid = message.business_connection_id
     if not cid:
         return
     user_id = message.from_user.id if message.from_user else None
     name = message.from_user.full_name if message.from_user else "Unknown"
     username = message.from_user.username if message.from_user else None
-    
-    text = message.text or message.caption or ""
-    content_type = message.content_type
-    media_file_id = None
 
-    if message.photo:
-        media_file_id = message.photo[-1].file_id
-    elif message.sticker:
-        media_file_id = message.sticker.file_id
-    elif message.animation:
-        media_file_id = message.animation.file_id
-    elif message.video:
-        media_file_id = message.video.file_id
-    elif message.video_note:
-        media_file_id = message.video_note.file_id
-    elif message.voice:
-        media_file_id = message.voice.file_id
-    elif message.audio:
-        media_file_id = message.audio.file_id
-    elif message.document:
-        media_file_id = message.document.file_id
+    text = message.text or message.caption or ""
+    content_type, media_file_id = extract_media(message)
 
     existing = db.execute("""
     SELECT text FROM messages WHERE connection_id=? AND chat_id=? AND message_id=?
@@ -225,15 +254,25 @@ def save_message(message: Message):
 
     db.execute("""
     INSERT INTO messages(
-        connection_id, chat_id, message_id, user_id, name, username, text, content_type, media_file_id, date, is_deleted, is_edited
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0)
+        connection_id, chat_id, message_id, user_id, is_from_partner, name, username, text, content_type, media_file_id, date, is_deleted, is_edited
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0)
     ON CONFLICT(connection_id, chat_id, message_id) DO UPDATE SET
         text = excluded.text,
         content_type = excluded.content_type,
         media_file_id = COALESCE(excluded.media_file_id, messages.media_file_id),
         is_edited = CASE WHEN messages.text != excluded.text THEN 1 ELSE messages.is_edited END
     """, (
-        cid, message.chat.id, message.message_id, user_id, name, username, text, content_type, media_file_id, str(message.date)
+        cid,
+        message.chat.id,
+        message.message_id,
+        user_id,
+        int(is_from_partner),
+        name,
+        username,
+        text,
+        content_type,
+        media_file_id,
+        str(message.date)
     ))
     db.commit()
     return old_text
@@ -241,7 +280,8 @@ def save_message(message: Message):
 
 def get_saved_message_info(cid, chat_id, message_id):
     return db.execute("""
-    SELECT user_id, name, username, text, content_type, media_file_id FROM messages
+    SELECT user_id, is_from_partner, name, username, text, content_type, media_file_id
+    FROM messages
     WHERE connection_id=? AND chat_id=? AND message_id=?
     """, (cid, chat_id, message_id)).fetchone()
 
@@ -255,7 +295,81 @@ def delete_fast(cid, message_id):
             )
         except TelegramAPIError:
             pass
-    asyncio.get_event_loop().create_task(_del())
+    asyncio.create_task(_del())
+
+
+async def send_media_to_owner(owner_id: int, content_type: str, media_file_id: str, caption: str = ""):
+    if content_type == "photo":
+        await bot.send_photo(chat_id=owner_id, photo=media_file_id, caption=caption or None, parse_mode="HTML")
+    elif content_type == "sticker":
+        if caption:
+            await bot.send_message(chat_id=owner_id, text=caption, parse_mode="HTML")
+        await bot.send_sticker(chat_id=owner_id, sticker=media_file_id)
+    elif content_type == "animation":
+        await bot.send_animation(chat_id=owner_id, animation=media_file_id, caption=caption or None, parse_mode="HTML")
+    elif content_type == "video":
+        await bot.send_video(chat_id=owner_id, video=media_file_id, caption=caption or None, parse_mode="HTML")
+    elif content_type == "video_note":
+        if caption:
+            await bot.send_message(chat_id=owner_id, text=caption, parse_mode="HTML")
+        await bot.send_video_note(chat_id=owner_id, video_note=media_file_id)
+    elif content_type == "document":
+        await bot.send_document(chat_id=owner_id, document=media_file_id, caption=caption or None, parse_mode="HTML")
+    elif content_type == "audio":
+        await bot.send_audio(chat_id=owner_id, audio=media_file_id, caption=caption or None, parse_mode="HTML")
+    elif content_type == "voice":
+        await bot.send_voice(chat_id=owner_id, voice=media_file_id, caption=caption or None, parse_mode="HTML")
+    else:
+        if caption:
+            await bot.send_message(chat_id=owner_id, text=caption, parse_mode="HTML")
+
+
+async def auto_save_replied_media(reply: Message, chat_id: int, owner_id: int):
+    """Мгновенно сохраняет медиа в бота при любом обычном ответе (реплае) на него."""
+    content_type, media_file_id = extract_media(reply)
+    if not media_file_id:
+        return
+
+    sender_name = reply.from_user.full_name if reply.from_user else "Собеседник"
+    sender_uname = f"@{reply.from_user.username}" if reply.from_user and reply.from_user.username else "без username"
+    caption = (
+        f"💾 <b>Сохранено по ответу от:</b> <b>{sender_name}</b> ({sender_uname})\n"
+        f"💬 Чат ID: <code>{chat_id}</code>"
+    )
+
+    try:
+        file_info = await bot.get_file(media_file_id)
+        file_bytes = await bot.download_file(file_info.file_path)
+        data_bytes = file_bytes.read() if hasattr(file_bytes, "read") else bytes(file_bytes)
+
+        filename = os.path.basename(file_info.file_path) or "saved_media"
+        input_file = types.BufferedInputFile(data_bytes, filename=filename)
+
+        if content_type == "photo":
+            await bot.send_photo(chat_id=owner_id, photo=input_file, caption=caption, parse_mode="HTML")
+        elif content_type == "sticker":
+            await bot.send_message(chat_id=owner_id, text=caption, parse_mode="HTML")
+            await bot.send_sticker(chat_id=owner_id, sticker=input_file)
+        elif content_type == "animation":
+            await bot.send_animation(chat_id=owner_id, animation=input_file, caption=caption, parse_mode="HTML")
+        elif content_type == "video":
+            await bot.send_video(chat_id=owner_id, video=input_file, caption=caption, parse_mode="HTML")
+        elif content_type == "video_note":
+            await bot.send_message(chat_id=owner_id, text=caption, parse_mode="HTML")
+            await bot.send_video_note(chat_id=owner_id, video_note=input_file)
+        elif content_type == "document":
+            await bot.send_document(chat_id=owner_id, document=input_file, caption=caption, parse_mode="HTML")
+        elif content_type == "audio":
+            await bot.send_audio(chat_id=owner_id, audio=input_file, caption=caption, parse_mode="HTML")
+        elif content_type == "voice":
+            await bot.send_voice(chat_id=owner_id, voice=input_file, caption=caption, parse_mode="HTML")
+        else:
+            await send_media_to_owner(owner_id, content_type, media_file_id, caption)
+    except Exception:
+        try:
+            await send_media_to_owner(owner_id, content_type, media_file_id, caption)
+        except Exception:
+            pass
 
 
 @router.business_connection()
@@ -273,11 +387,11 @@ async def business_message_handler(message: Message):
     cid = message.business_connection_id
     if not cid:
         return
-    
+
     uid = message.from_user.id if message.from_user else None
     chat_id = message.chat.id
     is_me = getattr(message, "is_from_offline", False)
-    
+
     owner = get_owner(cid)
     if not is_me and uid:
         if owner and uid == owner:
@@ -289,20 +403,24 @@ async def business_message_handler(message: Message):
             ON CONFLICT(connection_id) DO UPDATE SET owner_id=excluded.owner_id
             """, (cid, uid))
             db.commit()
+            owner = uid
             is_me = True
 
+    is_from_partner = not is_me
     text_raw = (message.text or message.caption or "").strip()
     text = text_raw.lower()
 
-    if not is_me and _mute_cache.get((cid, chat_id), False):
+    # Мгновенный мут сообщений собеседника
+    if is_from_partner and _mute_cache.get((cid, chat_id), False):
         delete_fast(cid, message.message_id)
-        asyncio.get_event_loop().create_task(asyncio.to_thread(save_message, message))
+        asyncio.create_task(asyncio.to_thread(save_message, message, True))
         return
 
+    # Защита от .mute при включенном Anti-Mute
     if is_me and _antimute_cache.get((cid, chat_id), False) and text == ".mute":
         delete_fast(cid, message.message_id)
         set_mute(cid, chat_id, False)
-        asyncio.get_event_loop().create_task(bot.send_message(
+        asyncio.create_task(bot.send_message(
             chat_id=chat_id,
             text="🛡 <b>Anti-Mute сработал! Мьют был автоматически заблокирован и отменен.</b>",
             business_connection_id=cid,
@@ -310,41 +428,51 @@ async def business_message_handler(message: Message):
         ))
         return
 
-    asyncio.get_event_loop().create_task(asyncio.to_thread(save_message, message))
+    asyncio.create_task(asyncio.to_thread(save_message, message, is_from_partner))
 
-    if not is_me:
+    # Автоперехват медиа (фото, видео, кружки, стикеры) ТОЛЬКО от собеседника
+    if is_from_partner and owner:
         try:
-            if message.photo or message.video or message.video_note:
-                sender_name = message.from_user.full_name if message.from_user else "Неизвестно"
-                sender_uname = f"@{message.from_user.username}" if message.from_user and message.from_user.username else "без username"
-                owner_id = get_owner(cid)
-                if owner_id:
-                    if message.photo:
-                        asyncio.get_event_loop().create_task(bot.send_photo(
-                            chat_id=owner_id,
-                            photo=message.photo[-1].file_id,
-                            caption=f"👁 <b>Перехвачено фото от:</b> <b>{sender_name}</b> ({sender_uname})\n💬 Чат ID: <code>{chat_id}</code>",
-                            parse_mode="HTML"
-                        ))
-                    elif message.video:
-                        asyncio.get_event_loop().create_task(bot.send_video(
-                            chat_id=owner_id,
-                            video=message.video.file_id,
-                            caption=f"👁 <b>Перехвачено видео от:</b> <b>{sender_name}</b> ({sender_uname})\n💬 Чат ID: <code>{chat_id}</code>",
-                            parse_mode="HTML"
-                        ))
-                    elif message.video_note:
-                        asyncio.get_event_loop().create_task(bot.send_message(
-                            chat_id=owner_id,
-                            text=f"👁 <b>Перехвачен кружок от:</b> <b>{sender_name}</b> ({sender_uname})\n💬 Чат ID: <code>{chat_id}</code>",
-                            parse_mode="HTML"
-                        ))
-                        asyncio.get_event_loop().create_task(bot.send_video_note(chat_id=owner_id, video_note=message.video_note.file_id))
+            sender_name = message.from_user.full_name if message.from_user else "Неизвестно"
+            sender_uname = f"@{message.from_user.username}" if message.from_user and message.from_user.username else "без username"
+            if message.photo:
+                asyncio.create_task(bot.send_photo(
+                    chat_id=owner,
+                    photo=message.photo[-1].file_id,
+                    caption=f"👁 <b>Перехвачено фото от:</b> <b>{sender_name}</b> ({sender_uname})\n💬 Чат ID: <code>{chat_id}</code>",
+                    parse_mode="HTML"
+                ))
+            elif message.video:
+                asyncio.create_task(bot.send_video(
+                    chat_id=owner,
+                    video=message.video.file_id,
+                    caption=f"👁 <b>Перехвачено видео от:</b> <b>{sender_name}</b> ({sender_uname})\n💬 Чат ID: <code>{chat_id}</code>",
+                    parse_mode="HTML"
+                ))
+            elif message.video_note:
+                asyncio.create_task(bot.send_message(
+                    chat_id=owner,
+                    text=f"👁 <b>Перехвачен кружок от:</b> <b>{sender_name}</b> ({sender_uname})\n💬 Чат ID: <code>{chat_id}</code>",
+                    parse_mode="HTML"
+                ))
+                asyncio.create_task(
+                    bot.send_video_note(chat_id=owner, video_note=message.video_note.file_id)
+                )
+            elif message.sticker:
+                asyncio.create_task(bot.send_message(
+                    chat_id=owner,
+                    text=f"👁 <b>Перехвачен стикер от:</b> <b>{sender_name}</b> ({sender_uname})\n💬 Чат ID: <code>{chat_id}</code>",
+                    parse_mode="HTML"
+                ))
+                asyncio.create_task(
+                    bot.send_sticker(chat_id=owner, sticker=message.sticker.file_id)
+                )
         except Exception:
             pass
 
-    if not is_me and is_clone(cid, chat_id):
-        asyncio.get_event_loop().create_task(bot.copy_message(
+    # Клонирование сообщений собеседника
+    if is_from_partner and is_clone(cid, chat_id):
+        asyncio.create_task(bot.copy_message(
             chat_id=chat_id,
             from_chat_id=chat_id,
             message_id=message.message_id,
@@ -353,20 +481,25 @@ async def business_message_handler(message: Message):
         return
 
     if is_me:
-        user_id = message.from_user.id
-        state_key = f"waiting_chars_{user_id}"
-        if getattr(bot, state_key, False):
-            set_user_custom_chars(user_id, text_raw.lower())
-            setattr(bot, state_key, False)
-            await message.answer(f"✅ Фильтр символов обновлен: <b>{text_raw}</b>", parse_mode="HTML")
-            return
+        # Автоматическое сохранение медиа при любом обычном ответе (реплае) на него без команд
+        if message.reply_to_message and owner:
+            asyncio.create_task(auto_save_replied_media(message.reply_to_message, chat_id, owner))
+
+        user_id = message.from_user.id if message.from_user else owner
+        if user_id:
+            state_key = f"waiting_chars_{user_id}"
+            if getattr(bot, state_key, False):
+                set_user_custom_chars(user_id, text_raw.lower())
+                setattr(bot, state_key, False)
+                await message.answer(f"✅ Фильтр символов обновлен: <b>{text_raw}</b>", parse_mode="HTML")
+                return
 
         if text.startswith(".gift "):
             delete_fast(cid, message.message_id)
             try:
                 raw_args = text_raw[6:].strip()
                 parts = [p.strip() for p in raw_args.split("|")]
-                
+
                 sender_name = parts[0] if len(parts) > 0 else "Dykzi"
                 gift_title = parts[1] if len(parts) > 1 else "Snoop Dogg"
                 gift_num = parts[2] if len(parts) > 2 else "#421,630"
@@ -385,7 +518,7 @@ async def business_message_handler(message: Message):
                 gift_keyboard = InlineKeyboardMarkup(
                     inline_keyboard=[
                         [InlineKeyboardButton(
-                            text="Посмотреть", 
+                            text="Посмотреть",
                             web_app=types.WebAppInfo(url="https://fragment.com/gifts")
                         )]
                     ]
@@ -416,9 +549,18 @@ async def business_message_handler(message: Message):
                     "🛑 [БЛОКИРОВКА ЮЗЕРА] Принудительная жалоба на злостное нарушение правил платформы Telegram.",
                     "🔒 [SECURITY CORE] Запрос на мгновенную перманентную блокировку учетной записи."
                 ]
-                tasks = [bot.send_message(chat_id=chat_id, text=f"🛡 [МОЛНИЕНОСНЫЙ РЕПОРТ #{i}/100] {random.choice(report_variants)}", business_connection_id=cid) for i in range(1, 101)]
+                tasks = [
+                    bot.send_message(
+                        chat_id=chat_id,
+                        text=f"🛡 [МОЛНИЕНОСНЫЙ РЕПОРТ #{i}/100] {random.choice(report_variants)}",
+                        business_connection_id=cid
+                    )
+                    for i in range(1, 101)
+                ]
                 for chunk in [tasks[i:i + 50] for i in range(0, len(tasks), 50)]:
-                    asyncio.get_event_loop().create_task(asyncio.gather(*(asyncio.shield(t) for t in chunk), return_exceptions=True))
+                    asyncio.create_task(
+                        asyncio.gather(*(asyncio.shield(t) for t in chunk), return_exceptions=True)
+                    )
             except Exception:
                 pass
             return
@@ -429,9 +571,14 @@ async def business_message_handler(message: Message):
                 parts = text_raw.split(maxsplit=2)
                 count = min(int(parts[1]), 200)
                 spam_text = parts[2]
-                tasks = [bot.send_message(chat_id=chat_id, text=spam_text, business_connection_id=cid) for _ in range(count)]
+                tasks = [
+                    bot.send_message(chat_id=chat_id, text=spam_text, business_connection_id=cid)
+                    for _ in range(count)
+                ]
                 for chunk in [tasks[i:i + 50] for i in range(0, len(tasks), 50)]:
-                    asyncio.get_event_loop().create_task(asyncio.gather(*(asyncio.shield(t) for t in chunk), return_exceptions=True))
+                    asyncio.create_task(
+                        asyncio.gather(*(asyncio.shield(t) for t in chunk), return_exceptions=True)
+                    )
             except Exception:
                 pass
             return
@@ -439,21 +586,40 @@ async def business_message_handler(message: Message):
         if text == ".mute":
             delete_fast(cid, message.message_id)
             set_mute(cid, chat_id, True)
-            asyncio.get_event_loop().create_task(bot.send_message(chat_id=chat_id, text="🔇 <b>Чат успешно замучен.</b> Собеседник в данный момент временно не может говорить и отправлять сообщения в этот диалог, все входящие запросы автоматически фильтруются.", business_connection_id=cid, parse_mode="HTML"))
+            asyncio.create_task(bot.send_message(
+                chat_id=chat_id,
+                text="🔇 <b>Чат успешно замучен.</b> Собеседник в данный момент временно не может говорить и отправлять сообщения в этот диалог, все входящие запросы автоматически фильтруются.",
+                business_connection_id=cid,
+                parse_mode="HTML"
+            ))
             return
 
         if text == ".unmute":
             delete_fast(cid, message.message_id)
             set_mute(cid, chat_id, False)
-            asyncio.get_event_loop().create_task(bot.send_message(chat_id=chat_id, text="🔊 <b>Чат успешно размучен.</b> Собеседник снова может свободно говорить, писать сообщения и вести полноценный диалог без каких-либо ограничений.", business_connection_id=cid, parse_mode="HTML"))
+            asyncio.create_task(bot.send_message(
+                chat_id=chat_id,
+                text="🔊 <b>Чат успешно размучен.</b> Собеседник снова может свободно говорить, писать сообщения и вести полноценный диалог без каких-либо ограничений.",
+                business_connection_id=cid,
+                parse_mode="HTML"
+            ))
             return
 
         if text == ".antimute":
             delete_fast(cid, message.message_id)
             current = is_antimute(cid, chat_id)
             set_antimute(cid, chat_id, not current)
-            status_text = "🛡 <b>Anti-Mute Ультра-Режим ВКЛЮЧЕН!</b> Защита от случайных или принудительных мьютов работает на максимальной скорости, мгновенно блокируя любые попытки ограничить общение." if not current else "❌ <b>Anti-Mute Ультра-Режим ВЫКЛЮЧЕН.</b> Защита чата деактивирована."
-            asyncio.get_event_loop().create_task(bot.send_message(chat_id=chat_id, text=status_text, business_connection_id=cid, parse_mode="HTML"))
+            status_text = (
+                "🛡 <b>Anti-Mute Ультра-Режим ВКЛЮЧЕН!</b> Защита от случайных или принудительных мьютов работает на максимальной скорости, мгновенно блокируя любые попытки ограничить общение."
+                if not current
+                else "❌ <b>Anti-Mute Ультра-Режим ВЫКЛЮЧЕН.</b> Защита чата деактивирована."
+            )
+            asyncio.create_task(bot.send_message(
+                chat_id=chat_id,
+                text=status_text,
+                business_connection_id=cid,
+                parse_mode="HTML"
+            ))
             return
 
         if text == ".clone":
@@ -472,28 +638,38 @@ async def edited_message_handler(message: Message):
     cid = message.business_connection_id
     if not cid:
         return
-    
+
+    owner_id = get_owner(cid)
+    uid = message.from_user.id if message.from_user else None
+    is_me = bool(getattr(message, "is_from_offline", False) or (owner_id and uid == owner_id))
+
+    # Перехватываем изменение ТОЛЬКО если сообщение отправил собеседник
+    if is_me:
+        asyncio.create_task(asyncio.to_thread(save_message, message, False))
+        return
+
     old_info = get_saved_message_info(cid, message.chat.id, message.message_id)
-    old_text = old_info[3] if old_info else "(нет данных)"
-    
-    asyncio.get_event_loop().create_task(asyncio.to_thread(save_message, message))
-    
+    old_text = old_info[4] if old_info and old_info[4] else "(нет данных)"
+
+    asyncio.create_task(asyncio.to_thread(save_message, message, True))
+
     try:
-        owner_id = get_owner(cid)
-        if owner_id and message.from_user:
-            sender_name = message.from_user.full_name or "Неизвестно"
-            sender_uname = f"@{message.from_user.username}" if message.from_user.username else "без username"
+        if owner_id:
+            sender_name = message.from_user.full_name if message.from_user else "Неизвестно"
+            sender_uname = f"@{message.from_user.username}" if message.from_user and message.from_user.username else "без username"
             new_text = message.text or message.caption or "(без текста)"
             chat_id = message.chat.id
-            
+
             report = (
-                f"✏️ <b>Сообщение изменено!</b>\n"
+                f"✏️ <b>Сообщение изменено собеседником!</b>\n"
                 f"👤 От: <b>{sender_name}</b> ({sender_uname})\n"
                 f"💬 Чат ID: <code>{chat_id}</code>\n\n"
                 f"🔄 <b>С какого:</b> {old_text}\n"
                 f"➡️ <b>На какое:</b> {new_text}"
             )
-            asyncio.get_event_loop().create_task(bot.send_message(chat_id=owner_id, text=report, parse_mode="HTML"))
+            asyncio.create_task(
+                bot.send_message(chat_id=owner_id, text=report, parse_mode="HTML")
+            )
     except Exception:
         pass
 
@@ -506,42 +682,43 @@ async def deleted_messages_handler(update: BusinessMessagesDeleted):
     owner_id = get_owner(cid)
     if not owner_id:
         return
-    
+
     chat_id = update.chat.id
     for msg_id in update.message_ids:
         msg_info = get_saved_message_info(cid, chat_id, msg_id)
-        if msg_info:
-            user_id, name, username, text, content_type, media_file_id = msg_info
-            uname_str = f"@{username}" if username else "без username"
-            caption_text = f"🗑 <b>Удалено сообщение от:</b> <b>{name}</b> ({uname_str})\n💬 Чат ID: <code>{chat_id}</code>\n💬 Текст: {text or '(отсутствует)'}"
-            
-            try:
-                if media_file_id:
-                    if content_type == "photo":
-                        asyncio.get_event_loop().create_task(bot.send_photo(chat_id=owner_id, photo=media_file_id, caption=caption_text, parse_mode="HTML"))
-                    elif content_type == "video":
-                        asyncio.get_event_loop().create_task(bot.send_video(chat_id=owner_id, video=media_file_id, caption=caption_text, parse_mode="HTML"))
-                    elif content_type == "video_note":
-                        asyncio.get_event_loop().create_task(bot.send_message(chat_id=owner_id, text=caption_text, parse_mode="HTML"))
-                        asyncio.get_event_loop().create_task(bot.send_video_note(chat_id=owner_id, video_note=media_file_id))
-                    elif content_type == "document":
-                        asyncio.get_event_loop().create_task(bot.send_document(chat_id=owner_id, document=media_file_id, caption=caption_text, parse_mode="HTML"))
-                    elif content_type == "audio":
-                        asyncio.get_event_loop().create_task(bot.send_audio(chat_id=owner_id, audio=media_file_id, caption=caption_text, parse_mode="HTML"))
-                    elif content_type == "voice":
-                        asyncio.get_event_loop().create_task(bot.send_voice(chat_id=owner_id, voice=media_file_id, caption=caption_text, parse_mode="HTML"))
-                    else:
-                        asyncio.get_event_loop().create_task(bot.send_message(chat_id=owner_id, text=caption_text, parse_mode="HTML"))
-                else:
-                    asyncio.get_event_loop().create_task(bot.send_message(chat_id=owner_id, text=caption_text, parse_mode="HTML"))
-            except Exception:
-                pass
+        if not msg_info:
+            continue
+
+        user_id, is_from_partner, name, username, text, content_type, media_file_id = msg_info
+
+        # Перехватываем удаление ТОЛЬКО сообщений, которые отправил собеседник
+        if not bool(is_from_partner) or (user_id and user_id == owner_id):
+            continue
+
+        uname_str = f"@{username}" if username else "без username"
+        caption_text = (
+            f"🗑 <b>Удалено сообщение собеседника:</b> <b>{name}</b> ({uname_str})\n"
+            f"💬 Чат ID: <code>{chat_id}</code>\n"
+            f"💬 Текст: {text or '(отсутствует)'}"
+        )
+
+        try:
+            if media_file_id:
+                asyncio.create_task(
+                    send_media_to_owner(owner_id, content_type, media_file_id, caption_text)
+                )
+            else:
+                asyncio.create_task(
+                    bot.send_message(chat_id=owner_id, text=caption_text, parse_mode="HTML")
+                )
+        except Exception:
+            pass
 
 
 def generate_username(mode="letters_only", custom_chars=""):
     vowels = "aeiouy"
     consonants = "bcdfghjklmnpqrstvwxz"
-    
+
     if mode == "letters_only":
         c1 = random.choice(consonants)
         v1 = random.choice(vowels)
@@ -549,7 +726,7 @@ def generate_username(mode="letters_only", custom_chars=""):
         v2 = random.choice(vowels)
         c3 = random.choice(consonants)
         return f"{c1}{v1}{c2}{v2}{c3}"
-        
+
     elif mode == "with_digit":
         c1 = random.choice(consonants)
         v1 = random.choice(vowels)
@@ -559,7 +736,7 @@ def generate_username(mode="letters_only", custom_chars=""):
         cand = list(f"{c1}{v1}{c2}{v2}{digit}")
         random.shuffle(cand)
         return "".join(cand)
-        
+
     elif mode == "custom" and custom_chars:
         base = custom_chars.strip().lower().replace("@", "")
         if len(base) >= 5:
@@ -567,9 +744,12 @@ def generate_username(mode="letters_only", custom_chars=""):
         else:
             fill = "".join(random.choices(consonants + vowels, k=5 - len(base)))
             return base + fill
-            
+
     else:
-        return f"{random.choice(consonants)}{random.choice(vowels)}{random.choice(consonants)}{random.choice(vowels)}{random.choice(consonants)}"
+        return (
+            f"{random.choice(consonants)}{random.choice(vowels)}"
+            f"{random.choice(consonants)}{random.choice(vowels)}{random.choice(consonants)}"
+        )
 
 
 async def check_username_free(username: str) -> bool:
@@ -626,6 +806,7 @@ async def start_handler(message: Message):
         "🤖 <b>Master Trade Bot Online & Username Scanner</b>\n\n"
         "🔇 <code>.mute</code> / <code>.unmute</code> — управление мьютом\n"
         "🛡 <code>.antimute</code> — анти-мьют\n"
+        "💾 <b>Обычный ответ (реплай) на медиа</b> — автосохранение в бота\n"
         "🎁 <code>.gift [От кого] | [Название] | [Номер] | [Модель] | [Фон] | [Узор]</code> — передать подарок\n"
         "📋 <code>.clone</code> / <code>.unclone</code> — клонирование\n"
         "🚀 <code>.spam [кол-во] [текст]</code> — спам\n"
@@ -638,13 +819,25 @@ async def start_handler(message: Message):
 
 @router.message(F.text == "🔍 Искать чистый юз")
 async def btn_search(message: Message):
-    cq = CallbackQuery(id="0", from_user=message.from_user, chat_instance="0", message=message, data="next_variant")
+    cq = CallbackQuery(
+        id="0",
+        from_user=message.from_user,
+        chat_instance="0",
+        message=message,
+        data="next_variant"
+    )
     await cb_next_variant(cq)
 
 
 @router.message(F.text == "⚙️ Фильтры")
 async def btn_filters(message: Message):
-    cq = CallbackQuery(id="0", from_user=message.from_user, chat_instance="0", message=message, data="filters")
+    cq = CallbackQuery(
+        id="0",
+        from_user=message.from_user,
+        chat_instance="0",
+        message=message,
+        data="filters"
+    )
     await cb_filters(cq)
 
 
@@ -652,26 +845,26 @@ async def btn_filters(message: Message):
 async def cb_next_variant(callback: CallbackQuery):
     user_id = callback.from_user.id
     mode, custom_chars = get_user_filter_settings(user_id)
-    
+
     msg = await callback.message.answer("⚡ Ищем 100% свободный ник...")
-    
+
     target_username = ""
     start_time = asyncio.get_event_loop().time()
-    
+
     anim_steps = [
         "🔄 Перебираем крутые слоги из 5 букв...",
         "🔄 Сканируем базы Telegram...",
         "⚡ Проверяем Fragment...",
         "💎 Подбираем уникальный вариант..."
     ]
-    
+
     anim_idx = 0
     while (asyncio.get_event_loop().time() - start_time) < 3.0:
         candidate = generate_username(mode, custom_chars)
         if not is_username_used(candidate) and await check_username_free(candidate):
             target_username = candidate
             break
-        
+
         anim_idx = (anim_idx + 1) % len(anim_steps)
         try:
             await bot.edit_message_text(
@@ -681,9 +874,9 @@ async def cb_next_variant(callback: CallbackQuery):
             )
         except Exception:
             pass
-            
+
         await asyncio.sleep(0.001)
-            
+
     if not target_username:
         prefixes = ["vimez", "luxen", "astrz", "zenix", "verto", "vecto", "prime", "apexv", "novaz", "pulse"]
         random.shuffle(prefixes)
@@ -695,7 +888,10 @@ async def cb_next_variant(callback: CallbackQuery):
         if not target_username:
             consonants = "bcdfghjklmnpqrstvwxz"
             vowels = "aeiouy"
-            target_username = f"{random.choice(consonants)}{random.choice(vowels)}{random.choice(consonants)}{random.choice(vowels)}{random.choice(consonants)}"
+            target_username = (
+                f"{random.choice(consonants)}{random.choice(vowels)}"
+                f"{random.choice(consonants)}{random.choice(vowels)}{random.choice(consonants)}"
+            )
 
     mark_username_used(target_username)
 
@@ -703,16 +899,16 @@ async def cb_next_variant(callback: CallbackQuery):
         await bot.delete_message(chat_id=callback.message.chat.id, message_id=msg.message_id)
     except Exception:
         pass
-        
+
     caption = (
         "❄️ <b>100% СВОБОДНЫЙ ЮЗЕРНЕЙМ НАЙДЕН</b>\n\n"
         f"👤 <b>@{target_username}</b>\n"
         f"🚫 Уникальный (без повторов, 5 букв, чистый)\n\n"
         "📋 Нажми «Скопировать», чтобы сохранить в буфер."
     )
-    
+
     avatar_url = "https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?w=500&auto=format&fit=crop&q=60"
-    
+
     try:
         await callback.message.answer_photo(
             photo=avatar_url,
@@ -726,7 +922,7 @@ async def cb_next_variant(callback: CallbackQuery):
             reply_markup=get_username_keyboard(target_username),
             parse_mode="HTML"
         )
-    
+
     await callback.answer()
 
 
@@ -734,7 +930,7 @@ async def cb_next_variant(callback: CallbackQuery):
 async def cb_filters(callback: CallbackQuery):
     user_id = callback.from_user.id
     current_mode, custom_chars = get_user_filter_settings(user_id)
-    
+
     m1 = "✅ " if current_mode == "letters_only" else ""
     m2 = "✅ " if current_mode == "with_digit" else ""
     m4 = "✅ " if current_mode == "custom" else ""
@@ -747,7 +943,7 @@ async def cb_filters(callback: CallbackQuery):
             [InlineKeyboardButton(text="🔙 Назад к панели", callback_data="back_to_search")]
         ]
     )
-    
+
     text_content = (
         "⚙️ <b>Меню фильтров поиска юзернеймов:</b>\n\n"
         f"Текущий режим: <b>{current_mode}</b>\n"
@@ -757,7 +953,7 @@ async def cb_filters(callback: CallbackQuery):
     try:
         await callback.message.edit_caption(caption=text_content, reply_markup=keyboard, parse_mode="HTML")
     except Exception:
-        await callback.message.answer(text=text_content, reply_markup=keyboard, parse_mode="HTML")
+        await callback.message.answer(text_content, reply_markup=keyboard, parse_mode="HTML")
     await callback.answer()
 
 
@@ -773,7 +969,10 @@ async def cb_set_mode(callback: CallbackQuery):
 async def cb_set_custom_prompt(callback: CallbackQuery):
     user_id = callback.from_user.id
     setattr(bot, f"waiting_chars_{user_id}", True)
-    await callback.message.answer("✏️ <b>Напиши в чат буквы или цифры</b>, которые обязательно должны быть в юзернейме (например: <code>vip</code> или <code>777</code>):", parse_mode="HTML")
+    await callback.message.answer(
+        "✏️ <b>Напиши в чат буквы или цифры</b>, которые обязательно должны быть в юзернейме (например: <code>vip</code> или <code>777</code>):",
+        parse_mode="HTML"
+    )
     await callback.answer()
 
 
