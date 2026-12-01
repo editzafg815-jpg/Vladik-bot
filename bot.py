@@ -298,6 +298,40 @@ def delete_fast(cid, message_id):
     asyncio.create_task(_del())
 
 
+def build_mute_kb(cid: str, chat_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="🔊 Размутить", callback_data=f"cmd_unmute:{cid}:{chat_id}")]
+        ]
+    )
+
+
+def build_unmute_kb(cid: str, chat_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="🔇 Замьютить", callback_data=f"cmd_mute:{cid}:{chat_id}")]
+        ]
+    )
+
+
+def build_antimute_kb(cid: str, chat_id: int, enabled: bool) -> InlineKeyboardMarkup:
+    label = "❌ Выключить Anti-Mute" if enabled else "🛡 Включить Anti-Mute"
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text=label, callback_data=f"cmd_antimute:{cid}:{chat_id}")]
+        ]
+    )
+
+
+def build_clone_kb(cid: str, chat_id: int, enabled: bool) -> InlineKeyboardMarkup:
+    label = "🛑 Выключить клон" if enabled else "📋 Включить клон"
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text=label, callback_data=f"cmd_clone:{cid}:{chat_id}")]
+        ]
+    )
+
+
 async def send_media_to_owner(owner_id: int, content_type: str, media_file_id: str, caption: str = ""):
     if content_type == "photo":
         await bot.send_photo(chat_id=owner_id, photo=media_file_id, caption=caption or None, parse_mode="HTML")
@@ -325,7 +359,6 @@ async def send_media_to_owner(owner_id: int, content_type: str, media_file_id: s
 
 
 async def auto_save_replied_media(reply: Message, chat_id: int, owner_id: int):
-    """Мгновенно сохраняет медиа в бота при любом обычном ответе (реплае) на него."""
     content_type, media_file_id = extract_media(reply)
     if not media_file_id:
         return
@@ -410,7 +443,7 @@ async def business_message_handler(message: Message):
     text_raw = (message.text or message.caption or "").strip()
     text = text_raw.lower()
 
-    # Мгновенный мут сообщений собеседника
+    # Мгновенное удаление сообщений замученного собеседника в первую очередь
     if is_from_partner and _mute_cache.get((cid, chat_id), False):
         delete_fast(cid, message.message_id)
         asyncio.create_task(asyncio.to_thread(save_message, message, True))
@@ -422,7 +455,8 @@ async def business_message_handler(message: Message):
         set_mute(cid, chat_id, False)
         asyncio.create_task(bot.send_message(
             chat_id=chat_id,
-            text="🛡 <b>Anti-Mute сработал! Мьют был автоматически заблокирован и отменен.</b>",
+            text="🛡 <b>Anti-Mute сработал! Мьют заблокирован.</b>",
+            reply_markup=build_unmute_kb(cid, chat_id),
             business_connection_id=cid,
             parse_mode="HTML"
         ))
@@ -430,7 +464,7 @@ async def business_message_handler(message: Message):
 
     asyncio.create_task(asyncio.to_thread(save_message, message, is_from_partner))
 
-    # Автоперехват медиа (фото, видео, кружки, стикеры) ТОЛЬКО от собеседника
+    # Перехват фото, видео, кружков и стикеров ТОЛЬКО от собеседника
     if is_from_partner and owner:
         try:
             sender_name = message.from_user.full_name if message.from_user else "Неизвестно"
@@ -481,7 +515,6 @@ async def business_message_handler(message: Message):
         return
 
     if is_me:
-        # Автоматическое сохранение медиа при любом обычном ответе (реплае) на него без команд
         if message.reply_to_message and owner:
             asyncio.create_task(auto_save_replied_media(message.reply_to_message, chat_id, owner))
 
@@ -588,7 +621,8 @@ async def business_message_handler(message: Message):
             set_mute(cid, chat_id, True)
             asyncio.create_task(bot.send_message(
                 chat_id=chat_id,
-                text="🔇 <b>Чат успешно замучен.</b> Собеседник в данный момент временно не может говорить и отправлять сообщения в этот диалог, все входящие запросы автоматически фильтруются.",
+                text="🔇 <b>Чат замучен.</b> Сообщения удаляются мгновенно.",
+                reply_markup=build_mute_kb(cid, chat_id),
                 business_connection_id=cid,
                 parse_mode="HTML"
             ))
@@ -599,7 +633,8 @@ async def business_message_handler(message: Message):
             set_mute(cid, chat_id, False)
             asyncio.create_task(bot.send_message(
                 chat_id=chat_id,
-                text="🔊 <b>Чат успешно размучен.</b> Собеседник снова может свободно говорить, писать сообщения и вести полноценный диалог без каких-либо ограничений.",
+                text="🔊 <b>Чат размучен.</b>",
+                reply_markup=build_unmute_kb(cid, chat_id),
                 business_connection_id=cid,
                 parse_mode="HTML"
             ))
@@ -607,30 +642,126 @@ async def business_message_handler(message: Message):
 
         if text == ".antimute":
             delete_fast(cid, message.message_id)
-            current = is_antimute(cid, chat_id)
-            set_antimute(cid, chat_id, not current)
+            current = not is_antimute(cid, chat_id)
+            set_antimute(cid, chat_id, current)
             status_text = (
-                "🛡 <b>Anti-Mute Ультра-Режим ВКЛЮЧЕН!</b> Защита от случайных или принудительных мьютов работает на максимальной скорости, мгновенно блокируя любые попытки ограничить общение."
-                if not current
-                else "❌ <b>Anti-Mute Ультра-Режим ВЫКЛЮЧЕН.</b> Защита чата деактивирована."
+                "🛡 <b>Anti-Mute ВКЛЮЧЕН.</b>"
+                if current
+                else "❌ <b>Anti-Mute ВЫКЛЮЧЕН.</b>"
             )
             asyncio.create_task(bot.send_message(
                 chat_id=chat_id,
                 text=status_text,
+                reply_markup=build_antimute_kb(cid, chat_id, current),
                 business_connection_id=cid,
                 parse_mode="HTML"
             ))
             return
 
         if text == ".clone":
-            set_clone(cid, chat_id, True)
             delete_fast(cid, message.message_id)
+            set_clone(cid, chat_id, True)
+            asyncio.create_task(bot.send_message(
+                chat_id=chat_id,
+                text="📋 <b>Клонирование ВКЛЮЧЕНО.</b>",
+                reply_markup=build_clone_kb(cid, chat_id, True),
+                business_connection_id=cid,
+                parse_mode="HTML"
+            ))
             return
 
         if text == ".unclone":
-            set_clone(cid, chat_id, False)
             delete_fast(cid, message.message_id)
+            set_clone(cid, chat_id, False)
+            asyncio.create_task(bot.send_message(
+                chat_id=chat_id,
+                text="🛑 <b>Клонирование ВЫКЛЮЧЕНО.</b>",
+                reply_markup=build_clone_kb(cid, chat_id, False),
+                business_connection_id=cid,
+                parse_mode="HTML"
+            ))
             return
+
+
+def _is_owner_click(callback: CallbackQuery, cid: str) -> bool:
+    owner_id = get_owner(cid)
+    return bool(owner_id and callback.from_user and callback.from_user.id == owner_id)
+
+
+@router.callback_query(F.data.startswith("cmd_unmute:"))
+async def cb_cmd_unmute(callback: CallbackQuery):
+    _, cid, chat_id_str = callback.data.split(":", 2)
+    if not _is_owner_click(callback, cid):
+        return await callback.answer("⛔ Только владелец аккаунта.", show_alert=True)
+    chat_id = int(chat_id_str)
+    set_mute(cid, chat_id, False)
+    try:
+        await callback.message.edit_text(
+            "🔊 <b>Чат размучен.</b>",
+            reply_markup=build_unmute_kb(cid, chat_id),
+            parse_mode="HTML"
+        )
+    except Exception:
+        pass
+    await callback.answer("🔊 Размучено")
+
+
+@router.callback_query(F.data.startswith("cmd_mute:"))
+async def cb_cmd_mute(callback: CallbackQuery):
+    _, cid, chat_id_str = callback.data.split(":", 2)
+    if not _is_owner_click(callback, cid):
+        return await callback.answer("⛔ Только владелец аккаунта.", show_alert=True)
+    chat_id = int(chat_id_str)
+    set_mute(cid, chat_id, True)
+    try:
+        await callback.message.edit_text(
+            "🔇 <b>Чат замучен.</b> Сообщения удаляются мгновенно.",
+            reply_markup=build_mute_kb(cid, chat_id),
+            parse_mode="HTML"
+        )
+    except Exception:
+        pass
+    await callback.answer("🔇 Замьючено")
+
+
+@router.callback_query(F.data.startswith("cmd_antimute:"))
+async def cb_cmd_antimute(callback: CallbackQuery):
+    _, cid, chat_id_str = callback.data.split(":", 2)
+    if not _is_owner_click(callback, cid):
+        return await callback.answer("⛔ Только владелец аккаунта.", show_alert=True)
+    chat_id = int(chat_id_str)
+    new_val = not is_antimute(cid, chat_id)
+    set_antimute(cid, chat_id, new_val)
+    status_text = "🛡 <b>Anti-Mute ВКЛЮЧЕН.</b>" if new_val else "❌ <b>Anti-Mute ВЫКЛЮЧЕН.</b>"
+    try:
+        await callback.message.edit_text(
+            status_text,
+            reply_markup=build_antimute_kb(cid, chat_id, new_val),
+            parse_mode="HTML"
+        )
+    except Exception:
+        pass
+    await callback.answer("🛡 Обновлено")
+
+
+@router.callback_query(F.data.startswith("cmd_clone:"))
+async def cb_cmd_clone(callback: CallbackQuery):
+    _, cid, chat_id_str = callback.data.split(":", 2)
+    if not _is_owner_click(callback, cid):
+        return await callback.answer("⛔ Только владелец аккаунта.", show_alert=True)
+    chat_id = int(chat_id_str)
+    new_val = not is_clone(cid, chat_id)
+    set_clone(cid, chat_id, new_val)
+    status_text = "📋 <b>Клонирование ВКЛЮЧЕНО.</b>" if new_val else "🛑 <b>Клонирование ВЫКЛЮЧЕНО.</b>"
+    try:
+        await callback.message.edit_text(
+            status_text,
+            reply_markup=build_clone_kb(cid, chat_id, new_val),
+            parse_mode="HTML"
+        )
+    except Exception:
+        pass
+    await callback.answer("📋 Обновлено")
 
 
 @router.edited_business_message()
@@ -643,7 +774,6 @@ async def edited_message_handler(message: Message):
     uid = message.from_user.id if message.from_user else None
     is_me = bool(getattr(message, "is_from_offline", False) or (owner_id and uid == owner_id))
 
-    # Перехватываем изменение ТОЛЬКО если сообщение отправил собеседник
     if is_me:
         asyncio.create_task(asyncio.to_thread(save_message, message, False))
         return
@@ -691,7 +821,6 @@ async def deleted_messages_handler(update: BusinessMessagesDeleted):
 
         user_id, is_from_partner, name, username, text, content_type, media_file_id = msg_info
 
-        # Перехватываем удаление ТОЛЬКО сообщений, которые отправил собеседник
         if not bool(is_from_partner) or (user_id and user_id == owner_id):
             continue
 
@@ -953,7 +1082,7 @@ async def cb_filters(callback: CallbackQuery):
     try:
         await callback.message.edit_caption(caption=text_content, reply_markup=keyboard, parse_mode="HTML")
     except Exception:
-        await callback.message.answer(text_content, reply_markup=keyboard, parse_mode="HTML")
+        await callback.message.answer(text=text_content, reply_markup=keyboard, parse_mode="HTML")
     await callback.answer()
 
 
