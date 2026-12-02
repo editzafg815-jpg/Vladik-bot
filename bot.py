@@ -3,10 +3,12 @@ import logging
 import os
 import random
 import re
+import socket
 import sqlite3
 import string
 import time
 from typing import Optional
+from urllib.parse import urlparse
 
 import aiohttp
 from aiohttp import web
@@ -151,12 +153,17 @@ for cid, chat_id, muted, antimute, clone_enabled in db.execute(
 async def get_http_session() -> aiohttp.ClientSession:
     global _http_session
     if _http_session is None or _http_session.closed:
-        timeout = aiohttp.ClientTimeout(total=3.0, connect=1.0)
-        connector = aiohttp.TCPConnector(limit=60, ttl_dns_cache=300)
+        timeout = aiohttp.ClientTimeout(total=4.5, connect=1.5)
+        connector = aiohttp.TCPConnector(limit=80, ttl_dns_cache=300)
         _http_session = aiohttp.ClientSession(
             timeout=timeout,
             connector=connector,
-            headers={"User-Agent": "Mozilla/5.0"},
+            headers={
+                "User-Agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+                )
+            },
         )
     return _http_session
 
@@ -261,13 +268,21 @@ def cache_phone(
 def set_mute(cid: str, chat_id: int, value: bool) -> None:
     val = bool(value)
     _mute_cache[(cid, chat_id)] = val
+    asyncio.create_task(
+        asyncio.to_thread(
+            _write_chat_flag, cid, chat_id, "muted", int(val)
+        )
+    )
+
+
+def _write_chat_flag(cid: str, chat_id: int, col: str, val: int) -> None:
     db.execute(
-        """
-        INSERT INTO chats(connection_id, chat_id, muted)
+        f"""
+        INSERT INTO chats(connection_id, chat_id, {col})
         VALUES (?, ?, ?)
-        ON CONFLICT(connection_id, chat_id) DO UPDATE SET muted=excluded.muted
+        ON CONFLICT(connection_id, chat_id) DO UPDATE SET {col}=excluded.{col}
         """,
-        (cid, chat_id, int(val)),
+        (cid, chat_id, val),
     )
     db.commit()
 
@@ -279,15 +294,11 @@ def is_muted(cid: str, chat_id: int) -> bool:
 def set_antimute(cid: str, chat_id: int, value: bool) -> None:
     val = bool(value)
     _antimute_cache[(cid, chat_id)] = val
-    db.execute(
-        """
-        INSERT INTO chats(connection_id, chat_id, antimute)
-        VALUES (?, ?, ?)
-        ON CONFLICT(connection_id, chat_id) DO UPDATE SET antimute=excluded.antimute
-        """,
-        (cid, chat_id, int(val)),
+    asyncio.create_task(
+        asyncio.to_thread(
+            _write_chat_flag, cid, chat_id, "antimute", int(val)
+        )
     )
-    db.commit()
 
 
 def is_antimute(cid: str, chat_id: int) -> bool:
@@ -297,15 +308,11 @@ def is_antimute(cid: str, chat_id: int) -> bool:
 def set_clone(cid: str, chat_id: int, value: bool) -> None:
     val = bool(value)
     _clone_cache[(cid, chat_id)] = val
-    db.execute(
-        """
-        INSERT INTO chats(connection_id, chat_id, clone_enabled)
-        VALUES (?, ?, ?)
-        ON CONFLICT(connection_id, chat_id) DO UPDATE SET clone_enabled=excluded.clone_enabled
-        """,
-        (cid, chat_id, int(val)),
+    asyncio.create_task(
+        asyncio.to_thread(
+            _write_chat_flag, cid, chat_id, "clone_enabled", int(val)
+        )
     )
-    db.commit()
 
 
 def is_clone(cid: str, chat_id: int) -> bool:
@@ -514,16 +521,23 @@ def get_saved_message_info(cid: str, chat_id: int, message_id: int):
 
 
 def delete_fast(cid: str, message_id: int) -> None:
-    async def _del():
-        try:
-            await bot.delete_business_messages(
-                business_connection_id=cid,
-                message_ids=[message_id],
-            )
-        except TelegramAPIError:
-            pass
+    """Мгновенная постановка задачи удаления бизнес-сообщения без блокировки."""
+    asyncio.create_task(
+        bot.delete_business_messages(
+            business_connection_id=cid,
+            message_ids=[message_id],
+        )
+    )
 
-    asyncio.create_task(_del())
+
+async def _safe_delete_message(cid: str, message_id: int) -> None:
+    try:
+        await bot.delete_business_messages(
+            business_connection_id=cid,
+            message_ids=[message_id],
+        )
+    except TelegramAPIError:
+        pass
 
 
 def build_mute_kb(cid: str, chat_id: int) -> InlineKeyboardMarkup:
@@ -652,82 +666,204 @@ async def auto_save_replied_message(cid: str, reply: Message, chat_id: int, owne
         await bot.send_message(chat_id=owner_id, text=caption, parse_mode="HTML")
 
 
+def _extract_meta(html: str, name_or_prop: str) -> Optional[str]:
+    patterns = [
+        rf'<meta[^>]+(?:name|property)=["\']{re.escape(name_or_prop)}["\'][^>]+content=["\'](.*?)["\']',
+        rf'<meta[^>]+content=["\'](.*?)["\'][^>]+(?:name|property)=["\']{re.escape(name_or_prop)}["\']',
+    ]
+    for pat in patterns:
+        m = re.search(pat, html, re.IGNORECASE | re.DOTALL)
+        if m:
+            cleaned = re.sub(r"\s+", " ", m.group(1)).strip()
+            if cleaned:
+                return cleaned
+    return None
+
+
+async def _resolve_ip(host: str) -> str:
+    try:
+        loop = asyncio.get_running_loop()
+        infos = await loop.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
+        ips = []
+        for info in infos:
+            ip = info[4][0]
+            if ip not in ips:
+                ips.append(ip)
+        return ", ".join(ips[:3]) if ips else "Не определён"
+    except Exception:
+        return "Не определён"
+
+
 async def check_link(url: str) -> str:
     raw = url.strip()
     if not raw.startswith(("http://", "https://")):
         raw = "https://" + raw
 
+    parsed_init = urlparse(raw)
+    init_host = parsed_init.hostname or ""
+
     try:
         session = await get_http_session()
+        redirect_chain: list[str] = [raw]
+
         async with session.get(raw, allow_redirects=True) as resp:
             status = resp.status
+            if resp.history:
+                for h in resp.history:
+                    h_url = str(h.url)
+                    if h_url not in redirect_chain:
+                        redirect_chain.append(h_url)
             final_url = str(resp.url)
+            if final_url not in redirect_chain:
+                redirect_chain.append(final_url)
+
+            parsed_final = urlparse(final_url)
+            final_host = parsed_final.hostname or init_host
+            ip_addr = await _resolve_ip(final_host) if final_host else "Не определён"
+
             ctype = resp.headers.get("Content-Type", "Неизвестно")
             server = resp.headers.get("Server", "Неизвестно")
+            x_powered = resp.headers.get("X-Powered-By", "")
 
             title = "Без названия"
             desc = "Без описания"
+            site_name = ""
+            og_type = ""
+            page_summary = ""
+
             if "text/html" in ctype.lower() or "xhtml" in ctype.lower():
                 html = await resp.text(errors="ignore")
+                og_title = _extract_meta(html, "og:title")
+                og_desc = _extract_meta(html, "og:description")
+                site_name = _extract_meta(html, "og:site_name") or ""
+                og_type = _extract_meta(html, "og:type") or ""
+                meta_desc = _extract_meta(html, "description")
+
                 t_match = re.search(r"<title[^>]*>(.*?)</title>", html, re.IGNORECASE | re.DOTALL)
-                if t_match:
-                    title = re.sub(r"\s+", " ", t_match.group(1)).strip() or "Без названия"
-                d_match = re.search(
-                    r'<meta[^>]+name=["\']description["\'][^>]+content=["\'](.*?)["\']',
-                    html,
-                    re.IGNORECASE | re.DOTALL,
-                )
-                if not d_match:
-                    d_match = re.search(
-                        r'<meta[^>]+content=["\'](.*?)["\'][^>]+name=["\']description["\']',
-                        html,
-                        re.IGNORECASE | re.DOTALL,
-                    )
-                if d_match:
-                    desc = re.sub(r"\s+", " ", d_match.group(1)).strip() or "Без описания"
+                html_title = re.sub(r"\s+", " ", t_match.group(1)).strip() if t_match else ""
+
+                title = og_title or html_title or "Без названия"
+                desc = og_desc or meta_desc or "Без описания"
+
+                # Извлекаем краткий видимый текст страницы для точного описания содержимого
+                body_match = re.search(r"<body[^>]*>(.*?)</body>", html, re.IGNORECASE | re.DOTALL)
+                if body_match:
+                    body_clean = re.sub(r"<(script|style|noscript)[^>]*>.*?</\1>", " ", body_match.group(1), flags=re.IGNORECASE | re.DOTALL)
+                    body_clean = re.sub(r"<[^>]+>", " ", body_clean)
+                    body_clean = re.sub(r"\s+", " ", body_clean).strip()
+                    if body_clean:
+                        page_summary = body_clean[:180] + ("..." if len(body_clean) > 180 else "")
 
             lower_final = final_url.lower()
             if "t.me/" in lower_final or "telegram.me/" in lower_final or "telegram.org" in lower_final:
                 if "/joinchat/" in lower_final or "/+" in lower_final:
-                    link_type = "🔒 Закрытая группа / канал Telegram"
-                elif lower_final.endswith("bot") or "bot?" in lower_final:
-                    link_type = "🤖 Telegram Бот"
+                    link_type = "🔒 Закрытая группа / инвайт-ссылка Telegram"
+                elif re.search(r"bot(?:/|\?|$)", lower_final):
+                    link_type = "🤖 Telegram Бот / Mini App"
                 elif "/s/" in lower_final:
-                    link_type = "📢 Telegram Канал"
+                    link_type = "📢 Публичный Telegram Канал (превью)"
                 else:
-                    link_type = "👤 Telegram Профиль / Чат"
+                    link_type = "👤 Telegram Профиль / Канал / Чат"
+            elif "fragment.com" in lower_final:
+                link_type = "💎 Fragment (NFT / юзернеймы / номера Telegram)"
+            elif og_type:
+                link_type = f"🌐 Веб-ресурс ({og_type})"
             else:
                 link_type = "🌐 Веб-сайт"
 
+            # Проверка подозрительных признаков и редиректов
+            flags: list[str] = []
+            if len(redirect_chain) > 2:
+                flags.append(f"🔀 Цепочка редиректов ({len(redirect_chain) - 1} переходов)")
+            if init_host and final_host and init_host.lower() != final_host.lower():
+                flags.append(f"↪️ Смена домена: {init_host} → {final_host}")
+            shorteners = {"bit.ly", "tinyurl.com", "t.co", "clck.ru", "cutt.ly", "is.gd", "goo.gl", "ow.ly"}
+            if any(s in init_host.lower() for s in shorteners):
+                flags.append("🔗 Сокращатель ссылок")
+
+            security_line = "🛡 <b>Признаки:</b> " + (", ".join(flags) if flags else "Явных аномалий не выявлено")
+
             if status == 200:
-                status_text = "✅ Работает (200 OK)"
+                status_text = "✅ Активна (200 OK)"
             elif status in (301, 302, 303, 307, 308):
                 status_text = f"🔄 Редирект ({status})"
             elif status == 403:
-                status_text = "⛔ Доступ запрещён (403)"
+                status_text = "⛔ Доступ запрещён / защита (403)"
             elif status == 404:
-                status_text = "❌ Не найдено (404)"
+                status_text = "❌ Страница не найдена (404)"
             elif status >= 500:
                 status_text = f"🔥 Ошибка сервера ({status})"
             else:
                 status_text = f"⚠️ Статус {status}"
 
+            chain_str = " → ".join(redirect_chain[-4:])
+
             return (
-                f"🔗 <b>Проверка ссылки:</b> <code>{raw}</code>\n\n"
+                f"🔗 <b>Полный пробив ссылки:</b> <code>{raw}</code>\n\n"
                 f"📡 <b>Статус:</b> {status_text}\n"
-                f"🏷 <b>Что находится:</b> {link_type}\n"
-                f"📌 <b>Заголовок:</b> {title[:160]}\n"
-                f"📝 <b>Описание:</b> {desc[:220]}{'...' if len(desc) > 220 else ''}\n"
-                f"🌐 <b>Конечный URL:</b> {final_url}\n"
-                f"🖥 <b>Сервер:</b> {server}\n"
-                f"📦 <b>Content-Type:</b> {ctype}"
+                f"🏷 <b>Что находится по факту:</b> {link_type}\n"
+                + (f"🏢 <b>Площадка:</b> {site_name}\n" if site_name else "")
+                + f"📌 <b>Заголовок:</b> {title[:180]}\n"
+                f"📝 <b>Описание:</b> {desc[:260]}{'...' if len(desc) > 260 else ''}\n"
+                + (f"📄 <b>Содержимое страницы:</b> {page_summary}\n" if page_summary else "")
+                + f"🌐 <b>Конечный URL:</b> {final_url}\n"
+                f"🧭 <b>Маршрут:</b> <code>{chain_str[:220]}</code>\n"
+                f"📡 <b>IP / Хост:</b> <code>{final_host}</code> (<code>{ip_addr}</code>)\n"
+                f"🖥 <b>Сервер:</b> {server}" + (f" ({x_powered})" if x_powered else "") + "\n"
+                f"📦 <b>Content-Type:</b> {ctype}\n"
+                f"{security_line}"
             )
     except aiohttp.ClientConnectorError:
-        return f"❌ <b>Ссылка недоступна:</b> <code>{raw}</code>\n\n🔴 Ошибка подключения / DNS не найден."
+        return (
+            f"❌ <b>Ссылка недоступна:</b> <code>{raw}</code>\n"
+            f"🌐 <b>Домен:</b> <code>{init_host}</code>\n"
+            f"🔴 Ошибка подключения или DNS-запись отсутствует."
+        )
     except asyncio.TimeoutError:
-        return f"⏱ <b>Таймаут:</b> <code>{raw}</code>\n\n🔴 Сервер не ответил вовремя."
+        return f"⏱ <b>Таймаут ответа:</b> <code>{raw}</code>\n\n🔴 Сервер не ответил вовремя."
     except Exception as e:
-        return f"❌ <b>Ошибка проверки:</b> <code>{raw}</code>\n\n🔴 {str(e)[:120]}"
+        return f"❌ <b>Ошибка проверки:</b> <code>{raw}</code>\n\n🔴 {str(e)[:150]}"
+
+
+async def _check_public_web_presence(clean_uname: str) -> tuple[str, str]:
+    """Проверяет публичное присутствие юзернейма на t.me и Fragment."""
+    tg_status = "Не проверено"
+    frag_status = "Не проверено"
+    try:
+        session = await get_http_session()
+        async with session.get(f"https://t.me/{clean_uname}", allow_redirects=True) as r:
+            if r.status == 200:
+                html = await r.text(errors="ignore")
+                og_t = _extract_meta(html, "og:title") or ""
+                og_d = _extract_meta(html, "og:description") or ""
+                if "If you have Telegram, you can contact" in html or "tgme_page_title" in html:
+                    tg_status = f"Активен на t.me ({og_t[:60]})" + (f" — {og_d[:70]}" if og_d else "")
+                else:
+                    tg_status = "Страница t.me отвечает (200)"
+            else:
+                tg_status = f"Не найден на t.me (HTTP {r.status})"
+    except Exception:
+        tg_status = "Нет доступа к t.me"
+
+    try:
+        session = await get_http_session()
+        async with session.get(f"https://fragment.com/username/{clean_uname}", allow_redirects=True) as r:
+            if r.status == 200:
+                html = await r.text(errors="ignore")
+                if "Auction" in html or "On auction" in html or "Place bid" in html:
+                    frag_status = "💎 На аукционе Fragment"
+                elif "Sold" in html or "Unavailable" in html or "Taken" in html:
+                    frag_status = "🔒 Занят / продан на Fragment"
+                elif "Available" in html:
+                    frag_status = "🟢 Свободен на Fragment"
+                else:
+                    frag_status = "Запись найдена на Fragment"
+            else:
+                frag_status = f"Статус {r.status}"
+    except Exception:
+        frag_status = "Нет доступа к Fragment"
+
+    return tg_status, frag_status
 
 
 async def check_user(query: str) -> str:
@@ -746,6 +882,8 @@ async def check_user(query: str) -> str:
         user_id = chat.id
         username = f"@{chat.username}" if chat.username else "нет"
         full_name = chat.full_name or "Не указано"
+        first_name = getattr(chat, "first_name", None) or "—"
+        last_name = getattr(chat, "last_name", None) or "—"
         bio = getattr(chat, "bio", None) or "Нет био"
         chat_type = chat.type
         type_map = {
@@ -758,26 +896,66 @@ async def check_user(query: str) -> str:
         type_text = type_map.get(chat_type, str(chat_type))
 
         phone = "Скрыт настройками приватности"
-        cached = db.execute("SELECT phone FROM phone_cache WHERE user_id=?", (user_id,)).fetchone()
+        cached = db.execute(
+            "SELECT phone, name FROM phone_cache WHERE user_id=? OR username=?",
+            (user_id, chat.username),
+        ).fetchone()
         if cached and cached[0]:
-            phone = cached[0]
+            phone = f"{cached[0]} (из базы)"
         elif getattr(chat, "phone_number", None):
             phone = chat.phone_number
 
         photo_status = "Есть" if getattr(chat, "photo", None) else "Нет"
 
+        # Количество записей/сообщений этого пользователя в локальной БД бота
+        db_msgs_row = db.execute(
+            "SELECT COUNT(*), MAX(date) FROM messages WHERE user_id=? OR username=?",
+            (user_id, chat.username),
+        ).fetchone()
+        seen_count = db_msgs_row[0] if db_msgs_row else 0
+        last_seen = db_msgs_row[1] if (db_msgs_row and db_msgs_row[1]) else "Нет в логах"
+
+        members_line = ""
+        if chat_type in ("group", "supergroup", "channel"):
+            try:
+                m_count = await bot.get_chat_member_count(user_id)
+                members_line = f"👥 <b>Участников / подписчиков:</b> <code>{m_count}</code>\n"
+            except Exception:
+                pass
+
+        web_lines = ""
+        if chat.username:
+            tg_info, frag_info = await _check_public_web_presence(chat.username)
+            web_lines = (
+                f"🌍 <b>Веб-профиль (t.me):</b> {tg_info}\n"
+                f"💎 <b>Fragment:</b> {frag_info}\n"
+            )
+
         return (
-            f"🔍 <b>Информация по запросу:</b> <code>{q}</code>\n\n"
+            f"🕵️ <b>Полный пробив по запросу:</b> <code>{q}</code>\n\n"
             f"🆔 <b>ID:</b> <code>{user_id}</code>\n"
-            f"👤 <b>Имя:</b> {full_name}\n"
+            f"👤 <b>Полное имя:</b> {full_name}\n"
+            f"🏷 <b>Имя / Фамилия:</b> {first_name} / {last_name}\n"
             f"📛 <b>Юзернейм:</b> {username}\n"
-            f"📝 <b>Био:</b> {bio}\n"
-            f"🏷 <b>Тип:</b> {type_text}\n"
+            f"📝 <b>Био / Описание:</b> {bio}\n"
+            f"📂 <b>Тип объекта:</b> {type_text}\n"
+            f"{members_line}"
             f"📞 <b>Телефон:</b> {phone}\n"
-            f"🖼 <b>Фото профиля:</b> {photo_status}"
+            f"🖼 <b>Фото профиля:</b> {photo_status}\n"
+            f"{web_lines}"
+            f"🗂 <b>В базе бота:</b> <code>{seen_count}</code> сообщ. (последнее: <code>{last_seen}</code>)"
         )
     except TelegramAPIError as e:
         err = str(e).lower()
+        clean_u = q.lstrip("@")
+        if clean_u and not clean_u.lstrip("-").isdigit():
+            tg_info, frag_info = await _check_public_web_presence(clean_u)
+            return (
+                f"⚠️ <b>Через Bot API объект скрыт или не открыт:</b> <code>{q}</code>\n\n"
+                f"🌍 <b>Публичный t.me:</b> {tg_info}\n"
+                f"💎 <b>Fragment:</b> {frag_info}\n"
+                f"🔴 <b>Ответ Telegram:</b> {str(e)[:140]}"
+            )
         if "chat not found" in err or "not found" in err or "user not found" in err:
             return f"❌ <b>Не найдено:</b> <code>{q}</code>\n\n🔴 Аккаунт, канал или бот не найден."
         if "too many requests" in err:
@@ -816,24 +994,27 @@ async def business_message_handler(message: Message):
     text_raw = (message.text or message.caption or "").strip()
     text = text_raw.lower()
 
+    # 1. Мгновенный автоснос сообщений собеседника при активном .mute (в обход любых задержек)
     if is_from_partner and _mute_cache.get((cid, chat_id), False):
-        delete_fast(cid, message.message_id)
+        asyncio.create_task(_safe_delete_message(cid, message.message_id))
         asyncio.create_task(persist_message_async(message, True))
         return
 
-    if is_me and _antimute_cache.get((cid, chat_id), False) and text == ".mute":
-        delete_fast(cid, message.message_id)
-        set_mute(cid, chat_id, False)
-        asyncio.create_task(
-            bot.send_message(
-                chat_id=chat_id,
-                text="🛡 <b>Anti-Mute сработал! Мьют заблокирован.</b>",
-                reply_markup=build_unmute_kb(cid, chat_id),
-                business_connection_id=cid,
-                parse_mode="HTML",
+    # 2. Перехват .mute от собеседника при включённом .antimute:
+    # отключаем мут, удаляем команду собеседника (если возможно) и отправляем быстрый ответ
+    if is_from_partner and _antimute_cache.get((cid, chat_id), False):
+        if text in {".mute", "mute", "/mute", "мут"} or text.startswith((".mute ", "mute ", "/mute ")):
+            set_mute(cid, chat_id, False)
+            asyncio.create_task(_safe_delete_message(cid, message.message_id))
+            asyncio.create_task(
+                bot.send_message(
+                    chat_id=chat_id,
+                    text="⚡🛡 <b>Anti-Mute сработал!</b> Мьют собеседника заблокирован, сообщения не удаляются.",
+                    reply_markup=build_unmute_kb(cid, chat_id),
+                    business_connection_id=cid,
+                    parse_mode="HTML",
+                )
             )
-        )
-        return
 
     asyncio.create_task(persist_message_async(message, is_from_partner))
 
@@ -892,9 +1073,10 @@ async def business_message_handler(message: Message):
             )
             return
 
-        if text.startswith(".check "):
+        if text.startswith(".check ") or text.startswith(".probiv "):
+            prefix_len = 7 if text.startswith(".check ") else 8
             delete_fast(cid, message.message_id)
-            query = text_raw[7:].strip()
+            query = text_raw[prefix_len:].strip()
             is_link = bool(
                 query.startswith(("http://", "https://", "www.", "t.me/", "telegram.me/"))
                 or ("/" in query and not query.startswith("@"))
@@ -1024,7 +1206,13 @@ async def business_message_handler(message: Message):
             delete_fast(cid, message.message_id)
             current = not is_antimute(cid, chat_id)
             set_antimute(cid, chat_id, current)
-            status_text = "🛡 <b>Anti-Mute ВКЛЮЧЕН.</b>" if current else "❌ <b>Anti-Mute ВЫКЛЮЧЕН.</b>"
+            if current:
+                set_mute(cid, chat_id, False)
+            status_text = (
+                "🛡 <b>Anti-Mute ВКЛЮЧЕН.</b> Перехватываю .mute от собеседника и блокирую удаление."
+                if current
+                else "❌ <b>Anti-Mute ВЫКЛЮЧЕН.</b>"
+            )
             asyncio.create_task(
                 bot.send_message(
                     chat_id=chat_id,
@@ -1114,6 +1302,8 @@ async def cb_cmd_antimute(callback: CallbackQuery):
     chat_id = int(chat_id_str)
     new_val = not is_antimute(cid, chat_id)
     set_antimute(cid, chat_id, new_val)
+    if new_val:
+        set_mute(cid, chat_id, False)
     status_text = "🛡 Anti-Mute ВКЛЮЧЕН." if new_val else "❌ Anti-Mute ВЫКЛЮЧЕН."
     try:
         await callback.message.edit_text(
@@ -1377,7 +1567,7 @@ async def start_handler(message: Message):
         "🔇 <code>.mute</code> / <code>.unmute</code> — управление мьютом\n"
         "🛡 <code>.antimute</code> — анти-мьют (защита)\n"
         "💾 Обычный ответ (реплай) на медиа/удаляшки — сохранение\n"
-        "🔗 <code>.check [ссылка/юзернейм/ID]</code> — проверка ссылки или аккаунта\n"
+        "🔗 <code>.check [ссылка/юзернейм/ID]</code> — пробив ссылки или аккаунта\n"
         "🎁 <code>.gift</code> — подарок\n"
         "📋 <code>.clone</code> / <code>.unclone</code> — клонирование\n"
         "🚀 <code>.spam [кол-во до 350] [текст]</code> — спам\n"
